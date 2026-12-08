@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Expiring text</title>
+  <style>
+    body {
+      max-width: 720px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      font: 16px system-ui, sans-serif;
+    }
+
+    textarea, input, button {
+      box-sizing: border-box;
+      width: 100%;
+      margin: .4rem 0 1rem;
+    }
+
+    textarea { min-height: 9rem; }
+    input, button { padding: .65rem; }
+    [hidden] { display: none !important; }
+    #status { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>Expiring text</h1>
+
+  <section id="decryptedSection" hidden>
+    <h2 id="decryptedHeading">Text</h2>
+    <textarea id="decryptedText" readonly></textarea>
+  </section>
+
+  <section id="createSection">
+    <h2>Create an expiring URL</h2>
+    <p>The text is gzip-compressed, then encoded in the URL. It is not encrypted.</p>
+
+    <label for="plainText">Text to share</label>
+    <textarea id="plainText"></textarea>
+
+    <label for="expiryHours">Expire after — hours</label>
+    <input id="expiryHours" type="number" min="0" step="1" value="2">
+
+    <label for="expiryMinutes">Expire after — minutes</label>
+    <input id="expiryMinutes" type="number" min="0" max="59" step="1" value="15">
+
+    <button id="createButton">Create and copy URL</button>
+
+    <label for="urlOutput">URL</label>
+    <textarea id="urlOutput" readonly></textarea>
+  </section>
+
+  <p id="status" role="status"></p>
+
+  <script>
+    "use strict";
+
+    const decryptedSection = document.querySelector("#decryptedSection");
+    const decryptedHeading = document.querySelector("#decryptedHeading");
+    const decryptedText = document.querySelector("#decryptedText");
+    const createSection = document.querySelector("#createSection");
+    const plainText = document.querySelector("#plainText");
+    const expiryHours = document.querySelector("#expiryHours");
+    const expiryMinutes = document.querySelector("#expiryMinutes");
+    const urlOutput = document.querySelector("#urlOutput");
+    const statusBox = document.querySelector("#status");
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let expiryTimer = null;
+
+    function base64url(bytes) {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+
+      return btoa(binary)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+    }
+
+    function unbase64url(value) {
+      const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+      const binary = atob(padded);
+
+      return Uint8Array.from(binary, ch => ch.charCodeAt(0));
+    }
+
+    async function gzip(bytes) {
+      const stream = new Blob([bytes]).stream()
+        .pipeThrough(new CompressionStream("gzip"));
+
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function gunzip(bytes) {
+      const stream = new Blob([bytes]).stream()
+        .pipeThrough(new DecompressionStream("gzip"));
+
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+
+    async function decodePayload() {
+      const payload = unbase64url(location.hash.slice(1));
+      const data = JSON.parse(decoder.decode(await gunzip(payload)));
+
+      if (!Number.isFinite(data.expiresAt) || typeof data.text !== "string") {
+        throw new Error("Invalid link data.");
+      }
+
+      if (Date.now() >= data.expiresAt) {
+        throw new Error("This link has expired.");
+      }
+
+      return data;
+    }
+
+    function startExpiryCountdown(expiresAt) {
+      if (expiryTimer) clearInterval(expiryTimer);
+
+      function updateHeading() {
+        const remainingMs = expiresAt - Date.now();
+
+        if (remainingMs <= 0) {
+          decryptedText.value = "";
+          decryptedHeading.textContent = "Link expired";
+          clearInterval(expiryTimer);
+          expiryTimer = null;
+          return;
+        }
+
+        const totalSeconds = Math.ceil(remainingMs / 1000);
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+
+        decryptedHeading.textContent =
+          `Text — ${hours}h ${minutes}m ${seconds}s left`;
+      }
+
+      updateHeading();
+      expiryTimer = setInterval(updateHeading, 1000);
+    }
+
+    document.querySelector("#createButton").addEventListener("click", async () => {
+      try {
+        if (location.protocol !== "https:") {
+          throw new Error("Host this page over HTTPS before creating shareable URLs.");
+        }
+
+        const hours = Number(expiryHours.value);
+        const minutes = Number(expiryMinutes.value);
+
+        if (
+          !Number.isInteger(hours) ||
+          !Number.isInteger(minutes) ||
+          hours < 0 ||
+          minutes < 0 ||
+          minutes > 59
+        ) {
+          throw new Error("Enter whole hours and minutes from 0 to 59.");
+        }
+
+        const durationMs = (hours * 60 + minutes) * 60 * 1000;
+        if (durationMs <= 0) {
+          throw new Error("Choose an expiry duration greater than zero.");
+        }
+
+        const data = JSON.stringify({
+          expiresAt: Date.now() + durationMs,
+          text: plainText.value
+        });
+
+        const compressed = await gzip(encoder.encode(data));
+        const url = new URL(location.href);
+        url.hash = base64url(compressed);
+        urlOutput.value = url.href;
+
+        try {
+          await navigator.clipboard.writeText(url.href);
+          statusBox.textContent =
+            `URL created and copied. It expires in ${hours} hour(s) and ${minutes} minute(s).`;
+        } catch {
+          statusBox.textContent =
+            `URL created, but clipboard access was denied. Copy it from the box above.`;
+        }
+      } catch (error) {
+        statusBox.textContent = error.message || "Could not create the URL.";
+      }
+    });
+
+    async function openLink() {
+      if (!location.hash || location.hash.length < 2) return;
+
+      createSection.hidden = true;
+      statusBox.textContent = "";
+
+      try {
+        const data = await decodePayload();
+        decryptedText.value = data.text;
+        decryptedSection.hidden = false;
+        createSection.hidden = false;
+        startExpiryCountdown(data.expiresAt);
+      } catch (error) {
+        statusBox.textContent = error.message || "Could not open this link.";
+        createSection.hidden = false;
+      }
+    }
+
+    openLink();
+  </script>
+</body>
+</html>
+``)
